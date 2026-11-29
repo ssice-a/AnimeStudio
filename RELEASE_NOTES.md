@@ -1,3 +1,9 @@
+# AnimeStudio v1.9.9
+
+- Exports Endfield facial morph mapping data from supported MonoBehaviour assets for EFF animation authoring.
+- Adds an experimental ACL AnimationClip fixture writer for validation. Regular author exports retain their existing path.
+- Windows x64 GUI and CLI packages are available for .NET 9 and .NET 10.
+
 # AnimeStudio v1.9.8
 
 - Export selected Endfield meshes with their source prefabs from the EFF menu. Select a source prefab when a mesh has multiple matching consumers.

@@ -25,9 +25,9 @@ if (args.Length == 4 && args[0] == "--native-mod-animation")
     NativeAnimationModChecks.Run(args[1], args[2], args[3]);
     return;
 }
-if (args.Length == 3 && args[0] == "--native-animation-clip")
+if ((args.Length == 3 || args.Length == 4) && args[0] == "--native-animation-clip")
 {
-    NativeAnimationClipChecks.Run(args[1], args[2]);
+    NativeAnimationClipChecks.Run(args[1], args[2], args.Length == 4 ? args[3] : null);
     return;
 }
 if (args.Length >= 3 && args[0] is "--inspect-particles" or "--inspect-effect-components")

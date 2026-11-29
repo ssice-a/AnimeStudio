@@ -180,6 +180,13 @@ namespace AnimeStudio.GUI
             if (!TryExportFile(exportPath, item, ".json", out var exportFullPath))
                 return false;
             var m_MonoBehaviour = (MonoBehaviour)item.Asset;
+            if (m_MonoBehaviour.serializedType?.m_Type?.m_Nodes?.Any(
+                    node => node.m_Name == "morphMappingNames") == true)
+            {
+                var avatar = EiemAnimationSourceReader.Read(m_MonoBehaviour);
+                File.WriteAllText(exportFullPath, avatar.ToString(Formatting.Indented));
+                return true;
+            }
             var type = m_MonoBehaviour.ToType();
             if (type == null)
             {

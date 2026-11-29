@@ -1,13 +1,14 @@
 using AnimeStudio;
 using AnimeStudio.GUI;
 using Newtonsoft.Json.Linq;
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using W = AnimeStudio.GUI.EiemAnimationClipWriter;
 
 internal static class NativeAnimationClipChecks
 {
-    internal static void Run(string source, string output)
+    internal static void Run(string source, string output, string aclEncoder = null)
     {
         source = Path.GetFullPath(source);
         output = Path.GetFullPath(output);
@@ -41,6 +42,7 @@ internal static class NativeAnimationClipChecks
                 new("Surface", W.Kind.MaterialVector, "_MainTex_ST", 137, new float[][] { [1,1,0,0], [2,2,0.5f,0.25f], [1,1,0,0] })
             };
             var clip = new W.Clip("EFF_MixedAnimationProbe", 2, true, tracks);
+            var aclBuffers = aclEncoder == null ? null : EncodeAclFixture(clip, output, aclEncoder);
             var document = W.Build(schema, clip);
             byte[] payload = document.Encode();
             Check(new TypeTreeDocument(schema, payload).Encode().SequenceEqual(payload), "native TypeTree roundtrip");
@@ -59,6 +61,19 @@ internal static class NativeAnimationClipChecks
             var modified = tracks.ToArray();
             modified[2] = modified[2] with { Samples = new float[][] { [0], [25], [0] } };
             Check(!W.Build(schema, clip with { Tracks = modified }).Encode().SequenceEqual(payload), "editing samples changes native Clip");
+            if (aclBuffers != null)
+            {
+                var aclDocument = W.Build(schema, clip, aclBuffers);
+                payload = aclDocument.Encode();
+                Check(new TypeTreeDocument(schema, payload).Encode().SequenceEqual(payload), "native ACL TypeTree roundtrip");
+                Check(W.Build(schema, clip with { Tracks = tracks.Reverse().ToArray() }, aclBuffers).Encode().SequenceEqual(payload),
+                    "deterministic native ACL binding order");
+                Reject(() => W.Build(schema, clip with { SampleRate = 3 }, aclBuffers), "mismatched ACL sample rate");
+                var badHeader = aclBuffers.Transform.ToArray();
+                badHeader[8] ^= 1;
+                Reject(() => W.Build(schema, clip, aclBuffers with { Transform = badHeader }), "invalid ACL signature");
+                document = aclDocument;
+            }
 
             byte[] metadata = EiemEffectPrefabWriter.CreateMetadataOnly(donor, original);
             Directory.CreateDirectory(output);
@@ -117,10 +132,23 @@ internal static class NativeAnimationClipChecks
             Check(objectReader.Position == info.byteStart + info.byteSize, "independent AnimationClip reader consumes whole object");
             Check(native.m_ClipBindingConstant.genericBindings.Count == 12, "all Transform, Shape and Material bindings in one Clip");
             var dense = native.m_MuscleClip.m_Clip.m_DenseClip;
-            Check(dense.m_FrameCount == 3 && dense.m_CurveCount == 17 && dense.m_SampleArray.Length == 51, "one native sample timeline");
             Check(native.m_ClipBindingConstant.genericBindings.Any(b => b.customType == 20) &&
                 native.m_ClipBindingConstant.genericBindings.Any(b => b.customType == 22), "independent reader identifies Shape and RendererMaterial tracks");
-            Check(Math.Abs(dense.m_SampleArray[17 + 7] - 75) < 1e-6, "Shape sample survives native serialization");
+            if (aclBuffers == null)
+            {
+                Check(dense.m_FrameCount == 3 && dense.m_CurveCount == 17 && dense.m_SampleArray.Length == 51, "one native sample timeline");
+                Check(Math.Abs(dense.m_SampleArray[17 + 7] - 75) < 1e-6, "Shape sample survives native serialization");
+            }
+            else
+            {
+                var acl = native.m_AclCompressedBuffer;
+                Check(dense.m_CurveCount == 0 && dense.m_SampleArray.Length == 0, "ACL fixture contains no dense fallback");
+                Check(acl.Version == 10 && acl.OutputTrackCount == 1 && acl.FloatCurveCount == 10, "independent ACL binding counts");
+                Check(acl.TransformBufferData.AsSpan(0, aclBuffers.Transform.Length).SequenceEqual(aclBuffers.Transform) &&
+                      acl.FloatBufferData.AsSpan(0, aclBuffers.Scalar.Length).SequenceEqual(aclBuffers.Scalar), "ACL source bytes survive serialization");
+                Check(acl.TransformSubTrackMasks.AsSpan(0, 3).SequenceEqual(new byte[] { 128, 128, 0 }),
+                    "scale is absent, position and rotation each have an output");
+            }
             Directory.CreateDirectory(output);
             File.WriteAllBytes(Path.Combine(output, "mixed-animation.ab"), EiemEffectNativeArchive.Write([(cab, serialized)]));
             File.WriteAllText(Path.Combine(output, "clip.json"), document.Root.ToJson().ToString());
@@ -129,12 +157,48 @@ internal static class NativeAnimationClipChecks
                 ["status"] = "offline-validated-awaiting-engine-evaluation", ["asset"] = asset,
                 ["nativeClipSha256"] = Convert.ToHexString(SHA256.HashData(payload)),
                 ["sourceSchema"] = source, ["frames"] = 3, ["duration"] = 1,
-                ["tracks"] = JArray.FromObject(tracks), ["engineEvaluated"] = false
+                ["tracks"] = JArray.FromObject(tracks), ["engineEvaluated"] = false, ["encoding"] = aclBuffers == null ? "dense" : "acl",
+                ["transformBytes"] = aclBuffers?.Transform.Length ?? 0, ["scalarBytes"] = aclBuffers?.Scalar.Length ?? 0
             }.ToString());
             Console.WriteLine("PASS mixed native Clip: independent reader, edits, roundtrip, isolation; engine evaluation pending: " + output);
             return;
         }
         throw new InvalidDataException("No schema donor contains AnimationClip and AssetBundle TypeTrees");
+    }
+
+    private static W.AclBuffers EncodeAclFixture(W.Clip clip, string output, string encoder)
+    {
+        Directory.CreateDirectory(output);
+        var input = Path.Combine(output, "acl-input.bin");
+        var transform = Path.Combine(output, "acl-transform.bin");
+        var scalar = Path.Combine(output, "acl-scalar.bin");
+        var transforms = clip.Tracks.Where(t => t.Kind is W.Kind.Position or W.Kind.Rotation or W.Kind.Scale)
+            .GroupBy(t => t.Path).OrderBy(g => g.Key, StringComparer.Ordinal);
+        var scalars = clip.Tracks.Where(t => t.Kind is not (W.Kind.Position or W.Kind.Rotation or W.Kind.Scale))
+            .OrderBy(t => t.Kind).ThenBy(t => t.Path, StringComparer.Ordinal).ThenBy(t => t.Property, StringComparer.Ordinal);
+        using (var writer = new BinaryWriter(File.Create(input)))
+        {
+            writer.Write(transforms.Count());
+            writer.Write(scalars.Sum(t => t.Samples[0].Length));
+            writer.Write(clip.Tracks[0].Samples.Count);
+            writer.Write(clip.SampleRate);
+            foreach (var group in transforms)
+                for (int frame = 0; frame < clip.Tracks[0].Samples.Count; frame++)
+                    foreach (var (kind, fallback) in new (W.Kind, float[])[]
+                    { (W.Kind.Position, [0, 0, 0]), (W.Kind.Rotation, [0, 0, 0, 1]), (W.Kind.Scale, [1, 1, 1]) })
+                        foreach (float value in group.SingleOrDefault(t => t.Kind == kind)?.Samples[frame] ?? fallback)
+                            writer.Write(value);
+            foreach (var track in scalars)
+                for (int component = 0; component < track.Samples[0].Length; component++)
+                    foreach (var sample in track.Samples)
+                        writer.Write(sample[component]);
+        }
+        var command = new ProcessStartInfo(Path.GetFullPath(encoder)) { UseShellExecute = false };
+        foreach (var path in new[] { input, transform, scalar }) command.ArgumentList.Add(path);
+        using var process = Process.Start(command) ?? throw new InvalidOperationException("Cannot start ACL fixture encoder");
+        process.WaitForExit();
+        Check(process.ExitCode == 0, "ACL fixture encoder succeeds");
+        return new W.AclBuffers(File.ReadAllBytes(transform), File.ReadAllBytes(scalar));
     }
 
     private static void Check(bool ok, string label) { if (!ok) throw new Exception(label); }
