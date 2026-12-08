@@ -114,8 +114,30 @@ internal static class EiemEffectAssetEdits
             .Concat(additions.Select(a => (Id:a.Id, Type:a.Type, Bytes:a.Payload))).OrderBy(o => o.Id).ToArray();
         if (rows.Select(r => r.Id).Distinct().Count() != rows.Length) throw new InvalidDataException("Duplicate native asset ID");
         using var metadata = new MemoryStream();
-        metadata.Write(original, 48, checked((int)file.ObjectCountOffset - 48));
         using var writer = new BinaryWriter(metadata, System.Text.Encoding.UTF8, true);
+        Dictionary<int, int> typeIds = null;
+        // Keep cross-referenced type tables intact. Plain tables can omit types
+        // with no remaining object row, while retaining every used TypeTree byte.
+        if (retained != null && file.m_Objects.Count != 0 && rows.Length != 0 &&
+            file.header.m_Endianess == 0 && file.m_RefTypes.Count == 0 &&
+            file.m_Types.All(type => type.m_TypeDependencies is not { Length: > 0 }))
+        {
+            int[] types = rows.Select(r => r.Type).Distinct().Order().ToArray();
+            if (types.Length < file.m_Types.Count)
+            {
+                metadata.Write(original, 48, checked((int)file.TypeCountOffset - 48));
+                writer.Write(types.Length);
+                typeIds = new Dictionary<int, int>(types.Length);
+                foreach (int type in types)
+                {
+                    var (start, end) = file.TypeTableEntries[type];
+                    metadata.Write(original, checked((int)start), checked((int)(end - start)));
+                    typeIds.Add(type, typeIds.Count);
+                }
+            }
+        }
+        if (typeIds == null)
+            metadata.Write(original, 48, checked((int)file.ObjectCountOffset - 48));
         writer.Write(rows.Length);
         while (metadata.Position % 4 != 0) writer.Write((byte)0);
         long table = metadata.Position; writer.Write(new byte[rows.Length * 24]);
@@ -128,7 +150,7 @@ internal static class EiemEffectAssetEdits
             while (output.Position % 8 != 0) output.WriteByte(0);
             long start = output.Position - offset; output.Write(rows[i].Bytes);
             metadata.Position = table + i * 24; writer.Write(rows[i].Id); writer.Write(start);
-            writer.Write((uint)rows[i].Bytes.Length); writer.Write(rows[i].Type);
+            writer.Write((uint)rows[i].Bytes.Length); writer.Write(typeIds == null ? rows[i].Type : typeIds[rows[i].Type]);
         }
         byte[] result = output.ToArray(); metadata.ToArray().CopyTo(result, 48);
         BinaryPrimitives.WriteUInt32BigEndian(result.AsSpan(20), (uint)metadata.Length);

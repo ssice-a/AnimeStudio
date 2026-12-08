@@ -122,6 +122,7 @@ namespace AnimeStudio
         private bool HasUncompressedDataHash = true;
         private bool HasBlockInfoNeedPaddingAtStart = true;
         private bool IsNarakaPagedBundle;
+        private ulong? narakaBundleSeed;
 
         public BundleFile(FileReader reader, Game game, bool lazyIndex = false)
         {
@@ -407,7 +408,7 @@ namespace AnimeStudio
         {
             Logger.Verbose("Creating on-demand Naraka block streams...");
             fileList = new List<StreamFile>();
-            var source = new LazyNarakaBundleData(reader.FullPath, reader.Position, m_BlocksInfo);
+            var source = new LazyNarakaBundleData(reader.FullPath, reader.Position, m_BlocksInfo, narakaBundleSeed);
             try
             {
                 foreach (var node in m_DirectoryInfo)
@@ -471,6 +472,8 @@ namespace AnimeStudio
             private readonly object sync = new();
             private readonly FileStream source;
             private readonly Block[] blocks;
+            private readonly long dataStart;
+            private readonly ulong? bundleSeed;
             private readonly Dictionary<int, CachedBlock> cache = new();
             private readonly LinkedList<int> lru = new();
             private long cachedBytes;
@@ -479,8 +482,10 @@ namespace AnimeStudio
 
             public long Length { get; }
 
-            public LazyNarakaBundleData(string path, long dataStart, List<StorageBlock> blockInfo)
+            public LazyNarakaBundleData(string path, long dataStart, List<StorageBlock> blockInfo, ulong? bundleSeed)
             {
+                this.dataStart = dataStart;
+                this.bundleSeed = bundleSeed;
                 source = new FileStream(
                     path,
                     FileMode.Open,
@@ -599,6 +604,8 @@ namespace AnimeStudio
                 {
                     source.Position = block.PhysicalOffset;
                     source.ReadExactly(compressed.AsSpan(0, compressedSize));
+                    if (bundleSeed is ulong seed && block.Compression != CompressionType.None && compressedSize != uncompressedSize)
+                        NarakaBundleMask.DecodeBlock(compressed.AsSpan(0, compressedSize), seed, block.PhysicalOffset - dataStart);
                     int numWrite;
                     switch (block.Compression)
                     {
@@ -875,6 +882,27 @@ namespace AnimeStudio
                     m_Header.flags = (ArchiveFlags)(
                         ((int)m_Header.flags & ~(int)ArchiveFlags.CompressionTypeMask)
                         | (int)CompressionType.Lz4HC);
+                    if (reader.Length - reader.Position >= sizeof(ushort))
+                    {
+                        var markerPosition = reader.Position;
+                        if (reader.ReadUInt16() == 0xF728)
+                        {
+                            // This layout stores biased header sizes and masks the directory
+                            // and the first 128 bytes of each compressed data page.
+                            if (m_Header.size <= 0x1E || m_Header.compressedBlocksInfoSize <= 0x96 ||
+                                m_Header.uncompressedBlocksInfoSize <= 0x82)
+                                throw new InvalidDataException("Invalid sizes in the masked Naraka Bundle header");
+                            m_Header.size -= 0x1E;
+                            m_Header.compressedBlocksInfoSize -= 0x96;
+                            m_Header.uncompressedBlocksInfoSize -= 0x82;
+                            narakaBundleSeed = NarakaBundleMask.GetSeed(m_Header.size,
+                                m_Header.compressedBlocksInfoSize, m_Header.uncompressedBlocksInfoSize);
+                        }
+                        else
+                        {
+                            reader.Position = markerPosition;
+                        }
+                    }
                 }
                 else
                 {
@@ -959,6 +987,9 @@ namespace AnimeStudio
             {
                 blocksInfoBytes = reader.ReadBytes((int)m_Header.compressedBlocksInfoSize);
             }
+            if (blocksInfoBytes.Length != m_Header.compressedBlocksInfoSize)
+                throw new InvalidDataException(
+                    $"Truncated bundle blocks-info: read {blocksInfoBytes.Length} of {m_Header.compressedBlocksInfoSize} bytes");
             MemoryStream blocksInfoUncompresseddStream;
             var blocksInfoBytesSpan = blocksInfoBytes.AsSpan(0, (int)m_Header.compressedBlocksInfoSize);
             var uncompressedSize = m_Header.uncompressedBlocksInfoSize;
@@ -984,6 +1015,28 @@ namespace AnimeStudio
                 case CompressionType.Lz4: //LZ4
                 case CompressionType.Lz4HC: //LZ4HC
                     {
+                        if (narakaBundleSeed is ulong seed)
+                        {
+                            if (uncompressedSize == 0 || uncompressedSize > 256u * 1024u * 1024u)
+                                throw new InvalidDataException("Invalid masked Naraka Bundle directory size");
+                            NarakaBundleMask.DecodeDirectory(blocksInfoBytes, seed);
+                            narakaBlocksInfoPayloadSize = blocksInfoBytes.Length;
+                            var data = GC.AllocateUninitializedArray<byte>(checked((int)uncompressedSize));
+                            int written;
+                            try
+                            {
+                                written = LZ4.Instance.Decompress(blocksInfoBytes, data);
+                            }
+                            catch (Exception ex)
+                            {
+                                throw new InvalidDataException("Invalid masked Naraka Bundle directory", ex);
+                            }
+                            var dataStart = (narakaBlocksInfoStart + narakaBlocksInfoPayloadSize + 0xFFF) & ~0xFFFL;
+                            if (written != data.Length || !LooksLikeNarakaBlocksInfo(data, dataStart, reader.Length))
+                                throw new InvalidDataException("Invalid masked Naraka Bundle directory");
+                            blocksInfoUncompresseddStream = new MemoryStream(data, writable: false);
+                            break;
+                        }
                         if (IsNarakaPagedBundle)
                         {
                             blocksInfoUncompresseddStream = DecompressNarakaBlocksInfo(
@@ -1153,16 +1206,55 @@ namespace AnimeStudio
             // Their private tail is still short, so locate the LZ4 boundary by
             // validating the decompressed Unity block-directory structure.
             var maxPadding = Math.Min(0x200, compressedBytes.Length - 1);
-            for (var padding = 0; padding <= maxPadding; padding++)
+            var firstLiteralEnd = GetLz4FirstLiteralEnd(compressedBytes, out var hasValidFirstMatch);
+            if (hasValidFirstMatch)
             {
-                if (TryCandidate(compressedBytes.Length - padding, out stream))
+                for (var padding = 0; padding <= maxPadding; padding++)
                 {
-                    compressedPayloadSize = matchedSize;
-                    return stream;
+                    if (TryCandidate(compressedBytes.Length - padding, out stream))
+                    {
+                        compressedPayloadSize = matchedSize;
+                        return stream;
+                    }
                 }
+            }
+            // Shortening the private tail cannot repair an invalid first LZ4
+            // match. A literal-only stream can still end before that match.
+            else if (firstLiteralEnd >= compressedBytes.Length - maxPadding && TryCandidate(firstLiteralEnd, out stream))
+            {
+                compressedPayloadSize = matchedSize;
+                return stream;
             }
 
             throw new InvalidDataException("Unable to locate Naraka blocks-info payload");
+        }
+
+        private static int GetLz4FirstLiteralEnd(ReadOnlySpan<byte> data, out bool hasValidMatch)
+        {
+            hasValidMatch = false;
+            if (data.IsEmpty) return -1;
+
+            var position = 1;
+            var literalLength = data[0] >> 4;
+            if (literalLength == 15)
+            {
+                byte extension;
+                do
+                {
+                    if (position == data.Length) return -1;
+                    extension = data[position++];
+                    if (extension > data.Length - position - literalLength) return -1;
+                    literalLength += extension;
+                } while (extension == byte.MaxValue);
+            }
+            if (literalLength > data.Length - position) return -1;
+            position += literalLength;
+            if (data.Length - position >= sizeof(ushort))
+            {
+                var offset = BinaryPrimitives.ReadUInt16LittleEndian(data[position..]);
+                hasValidMatch = offset > 0 && offset <= literalLength;
+            }
+            return position;
         }
 
         private bool LooksLikeNarakaBlocksInfo(ReadOnlySpan<byte> data, long dataStart, long bundleEnd)
@@ -1300,6 +1392,7 @@ namespace AnimeStudio
 
             byte[] firstBlockBytes = new byte[0];
             Span<byte> firstBlockSpan = Span<byte>.Empty;
+            var dataStart = reader.Position;
 
             for (int i = 0; i < m_BlocksInfo.Count; i++)
             {
@@ -1307,6 +1400,7 @@ namespace AnimeStudio
                 {
                     reader.AlignStream(0x1000);
                 }
+                var blockOffset = reader.Position - dataStart;
 
                 Logger.Verbose($"Reading block {i}...");
                 var blockInfo = m_BlocksInfo[i];
@@ -1396,7 +1490,10 @@ namespace AnimeStudio
                                 var compressedBytesSpan = compressedBytes.AsSpan(0, compressedSize);
                                 var uncompressedBytesSpan = uncompressedBytes.AsSpan(0, uncompressedSize);
 
-                                reader.Read(compressedBytesSpan);
+                                ReadExact(reader, compressedBytesSpan);
+
+                                if (narakaBundleSeed is ulong seed && compressedSize != uncompressedSize)
+                                    NarakaBundleMask.DecodeBlock(compressedBytesSpan, seed, blockOffset);
 
                                 if (Game.Type.IsHNACB1())
                                 {
@@ -1568,18 +1665,17 @@ namespace AnimeStudio
 
                             try
                             {
-                                reader.Read(compressedBytes, 0, compressedSize);
+                                var compressedBytesSpan = compressedBytes.AsSpan(0, compressedSize);
+                                ReadExact(reader, compressedBytesSpan);
+                                if (narakaBundleSeed is ulong seed && compressedSize != uncompressedSize)
+                                    NarakaBundleMask.DecodeBlock(compressedBytesSpan, seed, blockOffset);
                                 using var decompressor = new Decompressor();
                                 var numWrite = decompressor.Unwrap(compressedBytes, 0, compressedSize, uncompressedBytes, 0, uncompressedSize);
                                 if (numWrite != uncompressedSize)
                                 {
                                     throw new IOException($"Zstd decompression error, write {numWrite} bytes but expected {uncompressedSize} bytes");
                                 }
-                                blocksStream.Write(uncompressedBytes.ToArray(), 0, uncompressedSize);
-                            }
-                            catch (Exception ex)
-                            {
-                                Console.WriteLine($"Zstd decompression error:\n{ex}");
+                                blocksStream.Write(uncompressedBytes, 0, uncompressedSize);
                             }
                             finally
                             {
@@ -1622,6 +1718,18 @@ namespace AnimeStudio
             }
             ArrayPool<byte>.Shared.Return(firstBlockBytes, true);
             blocksStream.Position = 0;
+        }
+
+        private static void ReadExact(FileReader reader, Span<byte> buffer)
+        {
+            var total = 0;
+            while (total < buffer.Length)
+            {
+                var read = reader.Read(buffer.Slice(total));
+                if (read <= 0)
+                    throw new EndOfStreamException($"Unexpected end of bundle stream: read {total} of {buffer.Length} bytes");
+                total += read;
+            }
         }
 
         public int[] ParseVersion()

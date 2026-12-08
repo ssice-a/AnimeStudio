@@ -136,6 +136,9 @@ internal static class EffectRuntimeClosureChecks
                     if (member.fileName.EndsWith(".resS")) { streams.Add(member.fileName, bytes); continue; }
                     var reader = new FileReader(member.fileName, new MemoryStream(bytes, false)); readers.Add(reader);
                     var file = new SerializedFile(reader, manager);
+                    if (file.m_RefTypes.Count == 0 && file.m_Types.All(t => t.m_TypeDependencies is not { Length: > 0 }))
+                        Check(file.m_Objects.Select(o => o.typeID).Distinct().Count() == file.m_Types.Count,
+                            "runtime retains an unused serialized type");
                     var objects = file.m_Objects.ToDictionary(o => o.m_PathID, o => (JObject)new TypeTreeDocument(o.serializedType.m_Type,
                         bytes.AsSpan((int)o.byteStart, (int)o.byteSize).ToArray(), file.m_RefTypes).Root.ToJson());
                     native.Add(member.fileName, new(file, bytes, objects));

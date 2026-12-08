@@ -25,6 +25,8 @@ namespace AnimeStudio
         /// so peak RAM stays proportional to one bundle instead of the whole .block.
         /// </summary>
         public Action AfterBundleLoaded;
+        /// <summary>Reports the original bundle error to callers that require an exact source file.</summary>
+        public event Action<string, Exception> BundleLoadFailed;
 
         /// <summary>Number of cached resource streams (for map-builder flush decisions).</summary>
         public int ResourceFileCount => resourceFileReaders.Count;
@@ -626,7 +628,7 @@ namespace AnimeStudio
                     }
                 }
             }
-            catch (InvalidCastException)
+            catch (InvalidCastException error)
             {
                 string name = "";
                 switch (reader.FileType)
@@ -649,6 +651,7 @@ namespace AnimeStudio
                         break;
                 }
                 Logger.Error($"Game type mismatch, Expected {name} but got {Game.Name} ({Game.GetType().Name}) !!");
+                BundleLoadFailed?.Invoke(originalPath ?? reader.FullPath, error);
             }
             catch (Exception e)
             {
@@ -658,6 +661,7 @@ namespace AnimeStudio
                     str += $" from {Path.GetFileName(originalPath)}";
                 }
                 Logger.Error(str, e);
+                BundleLoadFailed?.Invoke(originalPath ?? reader.FullPath, e);
             }
             finally
             {

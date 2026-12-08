@@ -60,7 +60,7 @@ internal static class EiemEffectRuntimeWriter
         dependencies = groups.Select(g => g.Where(f => closure.Files.ContainsKey(f.Key))
             .SelectMany(f => closure.Dependencies[f.Key]).Select(c => cabGroups[c])
             .Where(i => i != groupIds[g.Key]).ToHashSet()).ToArray();
-        string key = EiemEffectBuildCommand.Hash(Encoding.UTF8.GetBytes("prefab-reference-closure-v2\n" + (allLods ? "all-lods-v1\n" : "") + (string)effect["prefab"] + "\n" +
+        string key = EiemEffectBuildCommand.Hash(Encoding.UTF8.GetBytes("prefab-reference-closure-v3\n" + (allLods ? "all-lods-v1\n" : "") + (string)effect["prefab"] + "\n" +
             (allLods ? "particle-always-simulate-v1\n" : "") + EiemEffectBuildCommand.Hash(File.ReadAllBytes(EiemEffectBuildCommand.SafePath(source,"source/manifest.json"))) + "\n" +
             string.Join("\n",products.OrderBy(p => p.Key,StringComparer.Ordinal).Select(p => p.Key+":"+EiemEffectBuildCommand.Hash(p.Value)))));
         var names = new Dictionary<string,string>(StringComparer.Ordinal);

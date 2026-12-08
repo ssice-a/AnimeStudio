@@ -59,10 +59,11 @@ internal static class NarakaPrefabPackageCommand
     {
         var cache = NarakaAppResIndex.GetCabCache(path);
         if (File.Exists(cache.MarkerPath) && File.ReadAllText(cache.MarkerPath).Trim() == cache.Fingerprint &&
-            File.Exists(cache.MapPath) && AssetsHelper.LoadCABMap(cache.MapPath)) return;
+            File.Exists(cache.MapPath) && AssetsHelper.LoadCABMap(cache.MapPath, requireEntries: true)) return;
         Directory.CreateDirectory(Path.GetDirectoryName(cache.MapPath)!);
         if (!AssetsHelper.BuildCABMap(catalog.BundlePaths, "Naraka-auto", catalog.StreamingAssetsRoot,
-                GameManager.GetGameByType(GameType.Naraka), cache.MapPath)) throw new InvalidDataException("Unable to build CAB dependency index");
+                GameManager.GetGameByType(GameType.Naraka), cache.MapPath))
+            throw new InvalidDataException("Unable to build the Naraka CAB dependency index. Check the Bundle read errors in the log.");
         File.WriteAllText(cache.MarkerPath, cache.Fingerprint);
     }
 

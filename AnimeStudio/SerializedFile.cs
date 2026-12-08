@@ -30,6 +30,8 @@ namespace AnimeStudio
         public int bigIDEnabled = 0;
         public List<ObjectInfo> m_Objects;
         // Exact table extent for author-side rewrites; ordinary reading is unchanged.
+        public long TypeCountOffset { get; private set; }
+        public List<(long Start, long End)> TypeTableEntries { get; } = new();
         public long ObjectTableStart { get; private set; }
         public long ObjectCountOffset { get; private set; }
         public long ObjectTableEnd { get; private set; }
@@ -112,12 +114,15 @@ namespace AnimeStudio
             }
 
             // Read Types
+            TypeCountOffset = reader.Position;
             int typeCount = reader.ReadInt32();
             m_Types = new List<SerializedType>();
             Logger.Verbose($"Found {typeCount} serialized types");
             for (int i = 0; i < typeCount; i++)
             {
+                long start = reader.Position;
                 m_Types.Add(ReadSerializedType(false));
+                TypeTableEntries.Add((start, reader.Position));
             }
 
             if (header.m_Version >= SerializedFileFormatVersion.Unknown_7 && header.m_Version < SerializedFileFormatVersion.Unknown_14)

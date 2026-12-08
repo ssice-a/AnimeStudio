@@ -200,6 +200,8 @@ namespace AnimeStudio
                 BaseFolder = baseFolder;
                 assetsManager.Game = game;
                 ForEachLoadedBundle(files, file => BuildCABMap(file, ref collision));
+                if (game.Type.IsNaraka() && CABMap.Count == 0)
+                    throw new InvalidDataException("No Naraka Bundle yielded any readable CABs.");
 
                 DumpCABMap(mapName, outputPath);
 
@@ -418,7 +420,9 @@ namespace AnimeStudio
             return true;
         }
 
-        public static bool LoadCABMap(string path)
+        public static bool LoadCABMap(string path) => LoadCABMap(path, requireEntries: false);
+
+        public static bool LoadCABMap(string path, bool requireEntries)
         {
             var mapName = Path.GetFileNameWithoutExtension(path);
             Logger.Info($"Loading {mapName}...");
@@ -428,11 +432,14 @@ namespace AnimeStudio
                 using var fs = File.OpenRead(path);
                 using var reader = new BinaryReader(fs);
                 ParseCABMap(reader);
+                if (requireEntries && CABMap.Count == 0)
+                    throw new InvalidDataException("The CAB dependency index contains no entries.");
                 Logger.Verbose($"Initialized CABMap with {CABMap.Count} entries");
                 Logger.Info($"Loaded {mapName} !!");
             }
             catch (Exception e)
             {
+                CABMap.Clear();
                 Logger.Warning($"{mapName} was not loaded, {e}");
                 return false;
             }

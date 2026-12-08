@@ -1,4 +1,5 @@
 using System.Drawing;
+using System.Buffers.Binary;
 using System.Text.Json;
 using AnimeStudio;
 using AnimeStudio.GUI;
@@ -9,6 +10,54 @@ using OpenTK.Mathematics;
 internal static class PrefabPreviewTests
 {
     private static void Check(bool condition, string message) { if (!condition) throw new InvalidDataException(message); }
+
+    internal static int UnreadableBundle(string output, string source = null)
+    {
+        var root = Directory.CreateDirectory(Path.GetFullPath(output)).FullName;
+        var bundle = Path.Combine(root, "invalid.bundle");
+        var bytes = new byte[0x2000];
+        byte[] header = [0x15, 0x1E, 0x1C, 0x0D, 0x0D, 0x23, 0x21, 0, 0, 0, 0, 7];
+        header.CopyTo(bytes, 0);
+        "5.x.x\02019.4.41f2\0"u8.CopyTo(bytes.AsSpan(12));
+        BinaryPrimitives.WriteInt64BigEndian(bytes.AsSpan(30), bytes.Length);
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(38), 4);
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(42), 32);
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(46), 0x246);
+        File.WriteAllBytes(bundle, bytes);
+
+        CheckUnreadableSource(source ?? bundle);
+
+        var map = Path.Combine(root, "index.bin");
+        var game = GameManager.GetGameByType(GameType.Naraka);
+        Check(!AssetsHelper.BuildCABMap([bundle], "Naraka-fixture", root, game, map) && !File.Exists(map),
+            "Indexing an unreadable Naraka Bundle published an empty cache");
+        using (var writer = new BinaryWriter(File.Create(map)))
+        {
+            writer.Write(root);
+            writer.Write(0);
+        }
+        Check(!AssetsHelper.LoadCABMap(map, requireEntries: true), "Accepted a previously published empty Naraka cache");
+        Console.WriteLine("PASS Naraka unreadable source diagnostics and empty index rejection");
+        return 0;
+    }
+
+    private static void CheckUnreadableSource(string bundle)
+    {
+        const string prefab = "assets/res/fixture.prefab";
+        var record = new VirtualAssetRecord("fixture.prefab", prefab, "GameObject", long.MinValue, bundle, 0, ContainerOnly: true);
+        try
+        {
+            NarakaPrefabPreview.Load(record, CancellationToken.None);
+            throw new Exception("Preview accepted an unreadable bundle");
+        }
+        catch (InvalidDataException error)
+        {
+            Check(error.Message.Contains(Path.GetFileName(bundle)) && error.Message.Contains("Unable to locate Naraka blocks-info payload"),
+                "Preview hid the Bundle error: " + error.Message);
+            Console.WriteLine(error.Message);
+        }
+    }
+
     internal static int Snapshots(string catalogPath, string output)
     {
         Logger.Silent = true;

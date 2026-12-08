@@ -16,23 +16,40 @@ internal sealed class NarakaPrefabLoader : IDisposable
     internal sealed record PrefabReference(GameObject Owner, string Path);
 
     internal readonly AssetsManager Manager;
+    private readonly string sourcePath;
     private readonly Dictionary<string, SerializedFile> files;
     private readonly Dictionary<SerializedFile, Dictionary<long, ObjectInfo>> objects;
     private readonly HashSet<string> reading = new(StringComparer.Ordinal);
+    private readonly HashSet<string> missingExternalFiles = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<(string Path, Exception Error)> dependencyErrors = new();
     private Dictionary<string, string> logicalPaths;
     private readonly Dictionary<AssetObject, Mesh> runtimeMeshes = new();
     internal readonly Dictionary<Mesh, AssetObject> RuntimeMeshSources = new();
     internal NarakaPrefabLoader(string source)
     {
+        sourcePath = Path.GetFullPath(source);
         Manager = new AssetsManager { Game = GameManager.GetGameByType(GameType.Naraka),
             SkipProcess = true, ResolveDependencies = true };
+        Exception sourceError = null;
+        void RecordSourceError(string path, Exception error)
+        {
+            if (string.Equals(path, sourcePath, StringComparison.OrdinalIgnoreCase))
+                sourceError = error;
+            else
+                dependencyErrors.Add((path ?? string.Empty, error));
+        }
+
+        Manager.BundleLoadFailed += RecordSourceError;
         try
         {
-            Manager.LoadFiles(new[] { source }, mergeSplitAssets: false);
+            Manager.LoadFiles(new[] { sourcePath }, mergeSplitAssets: false);
+            if (sourceError != null)
+                throw new InvalidDataException($"Unable to read Naraka Bundle '{Path.GetFileName(sourcePath)}': {sourceError.Message}", sourceError);
             files = Manager.assetsFileList.ToDictionary(f => f.fileName, StringComparer.OrdinalIgnoreCase);
             objects = files.Values.ToDictionary(f => f, f => f.m_Objects.ToDictionary(o => o.m_PathID));
         }
         catch { Manager.Clear(); throw; }
+        finally { Manager.BundleLoadFailed -= RecordSourceError; }
     }
 
     internal GameObject FindRoot(string container, string source)
@@ -197,9 +214,7 @@ internal sealed class NarakaPrefabLoader : IDisposable
     internal ClassIDType ReferenceType(PPtr<AssetObject> pointer, SerializedFile owner)
     {
         if (pointer == null || pointer.IsNull) return ClassIDType.UnknownType;
-        var file = owner;
-        if (pointer.m_FileID != 0 && (pointer.m_FileID < 1 || pointer.m_FileID > owner.m_Externals.Count ||
-            !files.TryGetValue(owner.m_Externals[pointer.m_FileID - 1].fileName, out file))) return ClassIDType.UnknownType;
+        if (!TryGetReferenceFile(pointer.m_FileID, owner, out var file)) return ClassIDType.UnknownType;
         return objects[file].TryGetValue(pointer.m_PathID, out var info) ? (ClassIDType)info.classID : ClassIDType.UnknownType;
     }
 
@@ -215,14 +230,50 @@ internal sealed class NarakaPrefabLoader : IDisposable
     internal T Resolve<T>(PPtr<T> pointer, SerializedFile owner) where T : AssetObject
     {
         if (pointer == null || pointer.IsNull) return null;
-        var file = owner;
-        if (pointer.m_FileID != 0)
+        if (!TryGetReferenceFile(pointer.m_FileID, owner, out var file))
         {
-            if (pointer.m_FileID < 1 || pointer.m_FileID > owner.m_Externals.Count ||
-                !files.TryGetValue(owner.m_Externals[pointer.m_FileID - 1].fileName, out file))
-                throw new InvalidDataException($"Missing external CAB for {owner.fileName}:{pointer.m_FileID}:{pointer.m_PathID}");
+            var name = pointer.m_FileID > 0 && pointer.m_FileID <= owner.m_Externals.Count
+                ? owner.m_Externals[pointer.m_FileID - 1].fileName : "invalid file ID";
+            if (dependencyErrors.Count > 0)
+            {
+                var first = dependencyErrors[0];
+                throw new InvalidDataException(
+                    $"Missing external CAB for {owner.fileName}:{pointer.m_FileID}:{pointer.m_PathID} ({name}); dependency bundle '{Path.GetFileName(first.Path)}' failed to load: {first.Error.Message}",
+                    first.Error);
+            }
+            throw new InvalidDataException($"Missing external CAB for {owner.fileName}:{pointer.m_FileID}:{pointer.m_PathID} ({name})");
         }
         return Read(file, pointer.m_PathID) as T;
+    }
+
+    private bool TryGetReferenceFile(int fileId, SerializedFile owner, out SerializedFile file)
+    {
+        file = owner;
+        if (fileId == 0) return true;
+        if (fileId < 0 || fileId > owner.m_Externals.Count) return false;
+        var name = owner.m_Externals[fileId - 1].fileName;
+        if (files.TryGetValue(name, out file)) return true;
+        if (missingExternalFiles.Contains(name)) return false;
+        if (!name.Equals("unity default resources", StringComparison.OrdinalIgnoreCase) &&
+            !name.Equals("unity_builtin_extra", StringComparison.OrdinalIgnoreCase)) return false;
+
+        // Unity ships these serialized files beside StreamingAssets, outside AppRes.info.
+        var directory = new FileInfo(sourcePath).Directory;
+        while (directory != null && !directory.Name.Equals("StreamingAssets", StringComparison.OrdinalIgnoreCase))
+            directory = directory.Parent;
+        if (directory?.Parent == null) { missingExternalFiles.Add(name); return false; }
+        var path = Path.Combine(directory.Parent.FullName, "Resources", name);
+        if (!File.Exists(path)) { missingExternalFiles.Add(name); return false; }
+
+        var resolveDependencies = Manager.ResolveDependencies;
+        Manager.ResolveDependencies = false;
+        try { Manager.LoadFiles(new[] { path }, mergeSplitAssets: false); }
+        finally { Manager.ResolveDependencies = resolveDependencies; }
+        file = Manager.assetsFileList.FirstOrDefault(f => string.Equals(f.fileName, name, StringComparison.OrdinalIgnoreCase));
+        if (file == null) { missingExternalFiles.Add(name); return false; }
+        files.Add(file.fileName, file);
+        objects.Add(file, file.m_Objects.ToDictionary(o => o.m_PathID));
+        return true;
     }
 
     private AssetObject Read(SerializedFile file, long pathId)

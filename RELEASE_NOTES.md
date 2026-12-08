@@ -1,3 +1,10 @@
+# AnimeStudio v1.9.10
+
+- Prunes unused serialized TypeTree entries when writing retained runtime effect packages (`prefab-reference-closure-v3`).
+- Adds decoding for masked paged Naraka Bundles (`0xF728`) and improves LZ4 boundary validation and unreadable-Bundle / empty CAB-index diagnostics.
+- Resolves Unity built-in `unity default resources` and `unity_builtin_extra` references when loading Naraka prefabs.
+- Windows x64 GUI and CLI packages are available for .NET 9 and .NET 10.
+
 # AnimeStudio v1.9.9
 
 - Exports Endfield facial morph mapping data from supported MonoBehaviour assets for EFF animation authoring.

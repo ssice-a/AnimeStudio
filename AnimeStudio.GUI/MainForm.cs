@@ -1389,7 +1389,7 @@ namespace AnimeStudio.GUI
             if (cacheIsCurrent)
             {
                 StatusStripUpdate("Loading cached Naraka Bundle dependencies...");
-                cabMapReady = await Task.Run(() => AssetsHelper.LoadCABMap(cache.MapPath));
+                cabMapReady = await Task.Run(() => AssetsHelper.LoadCABMap(cache.MapPath, requireEntries: true));
             }
 
             if (!cabMapReady)
@@ -1412,7 +1412,7 @@ namespace AnimeStudio.GUI
             endfieldVfsArchive = null;
             endfieldDependencyIndex = null;
             endfieldWorkspace = string.Empty;
-            ActivateVirtualAssetIndex(catalog.Index, cache.MapPath);
+            ActivateVirtualAssetIndex(catalog.Index, cabMapReady ? cache.MapPath : null);
             assetsManager.Game = Studio.Game;
             assetsManager.SpecifyUnityVersion = specifyUnityVersion.Text;
             Text = $"AnimeStudio v{System.Windows.Forms.Application.ProductVersion} - Naraka ({catalog.Branch})";
@@ -1420,7 +1420,7 @@ namespace AnimeStudio.GUI
                 $"Ready: {catalog.Index.AssetCount:N0} logical assets in {catalog.BundlePaths.Length:N0} Bundles" +
                 (cabMapReady
                     ? ". Select an asset to load and preview it."
-                    : ". Dependency cache failed; selected Bundles can still be opened without their external dependencies."));
+                    : ". No readable CAB dependency index. Logical paths only until a Bundle can be loaded."));
         }
 
         private async void extractFileToolStripMenuItem_Click(object sender, EventArgs e)

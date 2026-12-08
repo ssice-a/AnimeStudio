@@ -7,6 +7,31 @@ internal static class NarakaEffectPackageTests
     private const string Outfit = "assets/res/prefab/actor_visual_part/ch_f_ming_yulinglong/ch_f_ming_yulinglong_lv_s16_ui.prefab";
     private const string Effect = "assets/res/effect/fashion/appearance/yulinglong/fx_ch_f_ming_yulinglong_lv_s16.prefab";
 
+    internal static int UnityBuiltInMesh(string catalogPath, string output)
+    {
+        const string outfitPath = "assets/res/prefab/actor_visual_part/ch_f_ming_jiyingying/ch_f_ming_jiyingying_lv_s4.prefab";
+        const string meshSource = "unity default resources:10202";
+        Logger.Silent = true;
+        var catalog = NarakaAppResIndex.Load(catalogPath);
+        NarakaPrefabPackageCommand.PrepareMap(catalogPath, catalog);
+        var records = NarakaPrefabPackageCommand.BuildPrefabRecordMap(catalog.Index.Records);
+        NarakaPrefabPackageCommand.Export(records[outfitPath], output, records);
+
+        var package = JObject.Parse(File.ReadAllText(Path.Combine(output, "naraka.json")));
+        var mesh = ((JArray)package["effectMeshes"]!).OfType<JObject>()
+            .Single(row => (string)row["source"]! == meshSource);
+        var meshFile = (string)mesh["mesh"]!;
+        var checksums = JObject.Parse(File.ReadAllText(Path.Combine(output, "checksums.json")));
+        if ((string)mesh["sourceName"]! != "Cube" ||
+            !((JArray)mesh["uses"]!).Values<string>().Contains("ParticleSystemRenderer:m_Mesh") ||
+            ((JArray)package["renderers"]!).Count == 0 ||
+            !File.Exists(Path.Combine(output, meshFile)) || checksums[meshFile] == null)
+            throw new InvalidDataException("The outfit or its Unity built-in effect mesh is missing from the exported package");
+
+        Console.WriteLine($"NARAKA BUILT-IN EFFECT MESH PASS: {mesh["sourceName"]} ({meshSource})");
+        return 0;
+    }
+
     internal static int Run(string catalogPath, string output)
     {
         Logger.Silent = true;
